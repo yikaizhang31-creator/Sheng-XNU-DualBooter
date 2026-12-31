@@ -212,10 +212,7 @@ jobs:
           # Keep LLVM clang OFF PATH so Xcode 26.3 clang compiles XNU/macOS cleanly.
           BISON_ONLY="$(pwd)/bison-bin"
           mkdir -p "$BISON_ONLY"
-          cat > "$BISON_ONLY/bison" <<BEOF
-#!/usr/bin/env bash
-exec env M4="$CF/bin/m4" BISON_PKGDATADIR="$CF/share/bison" "$CF/bin/bison" "\$@"
-BEOF
+          printf '#!/usr/bin/env bash\nexec env M4="%s/bin/m4" BISON_PKGDATADIR="%s/share/bison" "%s/bin/bison" "$@"\n' "$CF" "$CF" "$CF" > "$BISON_ONLY/bison"
           chmod +x "$BISON_ONLY/bison"
           # Also test Xcode's built-in bison 2.3 cleanly without env pollution
           printf '%%%%\na: '\''x'\'';\n' > /tmp/tb2.y
