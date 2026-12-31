@@ -5,11 +5,14 @@ permissions:
   contents: read
 jobs:
   probe:
-    runs-on: macos-15-intel
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
     steps:
       - run: |
           sw_vers
           uname -m
-          ls -d /Applications/Xcode*.app || true
-          command -v newfs_apfs hdiutil || true
+          ls -d /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null || true
