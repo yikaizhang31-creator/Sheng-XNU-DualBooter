@@ -155,7 +155,7 @@ jobs:
           echo "::group::Install conda-forge LLVM 23.1.7, clang-23, lld, bison, dtc, glslang"
           curl -fSL --retry 3 "https://micro.mamba.pm/api/micromamba/osx-64/latest" | tar -xj bin/micromamba
           ./bin/micromamba create -y -p "$CF" -c conda-forge --override-channels \
-            "llvm-tools=23.1.7" "clang-23=23.1.7" "lld=23.1.7" "bison=3.8.2" "dtc=1.7.2" "glslang=16.7.0"
+            "llvm-tools=23.1.7" "clang-23=23.1.7" "clang=23.1.7" "lld=23.1.7" "bison=3.8.2" "dtc=1.7.2" "glslang=16.7.0"
           sudo mkdir -p /usr/local/Cellar/llvm /usr/local/opt
           sudo ln -sfn "$CF" /usr/local/Cellar/llvm/23.1.7
           sudo ln -sfn /usr/local/Cellar/llvm/23.1.7 /usr/local/opt/llvm
@@ -238,7 +238,8 @@ jobs:
             command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
           done
           [ -x "$BISON_ONLY/bison" ] || { echo "missing bison"; exit 1; }
-          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+          if [ ! -x "$LLVM_PREFIX/bin/clang" ] && [ -x "$LLVM_PREFIX/bin/clang-23" ]; then sudo ln -sfn "$LLVM_PREFIX/bin/clang-23" "$LLVM_PREFIX/bin/clang"; fi
+          for t in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; exit 1; }
           done
 
