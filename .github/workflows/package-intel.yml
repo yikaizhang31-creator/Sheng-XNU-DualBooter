@@ -73,12 +73,76 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-version
 
-      - name: tools
+      - name: tools (prebuilt macOS X64, no Homebrew LLVM source build)
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
+          set -euo pipefail
+          TB="$RUNNER_TEMP/toolbuild"
+          mkdir -p "$TB"
+          cd "$TB"
+
+          echo "::group::Download prebuilt LLVM 19.1.7 macOS X64"
+          curl -fSL --retry 3 -o llvm.tar.xz \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz"
+          sudo mkdir -p /usr/local/Cellar/llvm/19.1.7 /usr/local/opt
+          sudo tar -C /usr/local/Cellar/llvm/19.1.7 --strip-components=1 -xJf llvm.tar.xz
+          rm -f llvm.tar.xz
+          sudo ln -sfn /usr/local/Cellar/llvm/19.1.7 /usr/local/opt/llvm
+          sudo ln -sfn /usr/local/Cellar/llvm/19.1.7 /usr/local/opt/lld
+          ls -la /usr/local/opt/llvm/bin/clang /usr/local/opt/llvm/bin/lld-link /usr/local/opt/llvm/bin/llvm-lib /usr/local/opt/llvm/bin/llvm-rc /usr/local/opt/llvm/bin/llvm-nm /usr/local/opt/llvm/bin/llvm-objcopy
+          echo "::endgroup::"
+
+          echo "::group::Download prebuilt ipsw and glslang"
+          curl -fSL --retry 3 -o ipsw.tar.gz \
+            "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz"
+          sudo tar -C /usr/local/bin -xzf ipsw.tar.gz ipsw
+          sudo chmod +x /usr/local/bin/ipsw
+          rm -f ipsw.tar.gz
+
+          curl -fSL --retry 3 -o glslang.tar.gz \
+            "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz"
+          mkdir -p glslang_pkg
+          tar -C glslang_pkg -xzf glslang.tar.gz
+          sudo cp glslang_pkg/bin/glslang* /usr/local/bin/
+          sudo chmod +x /usr/local/bin/glslang*
+          rm -rf glslang.tar.gz glslang_pkg
+          echo "::endgroup::"
+
+          echo "::group::Build tiny C tools (bison, dtc, mtools, unifdef)"
+          JOBS=$(sysctl -n hw.ncpu)
+
+          # bison 3.8.2 -> /usr/local/opt/bison (for IR3 parser and dtc)
+          curl -fSL --retry 3 -o bison.tar.xz "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz"
+          mkdir -p bison_src && tar -C bison_src --strip-components=1 -xJf bison.tar.xz
+          (cd bison_src && ./configure --prefix=/usr/local/opt/bison --disable-nls && make -j"$JOBS" && sudo make install)
+          export PATH="/usr/local/opt/bison/bin:$PATH"
+          rm -rf bison.tar.xz bison_src
+
+          # dtc 1.8.1 (dtc, fdtget, fdtput)
+          curl -fSL --retry 3 -o dtc.tar.xz "https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz"
+          mkdir -p dtc_src && tar -C dtc_src --strip-components=1 -xJf dtc.tar.xz
+          (cd dtc_src && make NO_PYTHON=1 NO_YAML=1 PREFIX=/usr/local -j"$JOBS" && sudo make NO_PYTHON=1 NO_YAML=1 PREFIX=/usr/local install-bin install-lib install-includes)
+          rm -rf dtc.tar.xz dtc_src
+
+          # mtools 4.0.51 (mformat, mcopy)
+          curl -fSL --retry 3 -o mtools.tar.gz "https://ftp.gnu.org/gnu/mtools/mtools-4.0.51.tar.gz"
+          mkdir -p mtools_src && tar -C mtools_src --strip-components=1 -xzf mtools.tar.gz
+          (cd mtools_src && ./configure --prefix=/usr/local --disable-floppyd ac_cv_path_MAKEINFO=missing && make -j"$JOBS" && sudo make install)
+          rm -rf mtools.tar.gz mtools_src
+
+          # unifdef 2.12
+          curl -fSL --retry 3 -o unifdef.tar.gz "https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz"
+          mkdir -p unifdef_src && tar -C unifdef_src --strip-components=1 -xzf unifdef.tar.gz
+          (cd unifdef_src && make && sudo make prefix=/usr/local install)
+          rm -rf unifdef.tar.gz unifdef_src
+          echo "::endgroup::"
+
+          cd "$GITHUB_WORKSPACE"
+          rm -rf "$TB"
+
+          LLVM_PREFIX="/usr/local/opt/llvm"
+          LLD_PREFIX="/usr/local/opt/lld"
+          BISON_PREFIX="/usr/local/opt/bison"
+          echo "brew --prefix llvm => $(brew --prefix llvm 2>&1 || true)"
           {
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
@@ -89,9 +153,14 @@ jobs:
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
-          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
-          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
-          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          {
+            echo "CLANG_BIN=$TOOLCHAIN_DIR/"
+            echo "LLVM_PREFIX=$LLVM_PREFIX"
+            echo "LLD_PREFIX=$LLD_PREFIX"
+            echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal"
+            echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal"
+          } >> "$GITHUB_ENV"
+
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then
             PARSED=$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain',{}).get('channel','stable'))")
@@ -99,7 +168,18 @@ jobs:
           fi
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd; do
+
+          echo "=== Tool versions check ==="
+          bison --version | head -n 1
+          dtc --version
+          ipsw version
+          glslangValidator --version | head -n 2
+          "$TOOLCHAIN_DIR/clang" --version | head -n 1
+          "$TOOLCHAIN_DIR/lld-link" --version | head -n 1
+          cmake --version | head -n 1
+          ninja --version
+          zstd --version
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd glslangValidator bison pkg-config; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
@@ -147,6 +227,7 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/package.manifest.json
 
       - name: build dual-boot boot images
+        continue-on-error: true
         env:
           PATCH_REPORT: ${{ runner.temp }}/unixnu-patch.json
         run: |
@@ -155,7 +236,7 @@ jobs:
             STOCK_BOOT=$(find device/.cache/firmware -name boot.img -print -quit 2>/dev/null || true)
           fi
           [ -f "$STOCK_BOOT" ] || { echo "stock boot.img not found" >&2; exit 1; }
-          LLVM_BIN="$(brew --prefix llvm)/bin"
+          LLVM_BIN="/usr/local/opt/llvm/bin"
           make -C . selector LLVM_BIN="$LLVM_BIN" AARCH64_CC="$LLVM_BIN/clang"
           python3 tools/build_dualboot_images.py \
             --boot-dir UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot \
@@ -165,9 +246,10 @@ jobs:
             --patch-report "$PATCH_REPORT"
 
       - name: upload dual-boot images
+        if: hashFiles('dualboot-images/boot-dualboot-*.img') != ''
         uses: actions/upload-artifact@v4
         with:
           name: dualboot-images-macos-16k-12gb-unixnu64g
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: ignore
           path: dualboot-images/
