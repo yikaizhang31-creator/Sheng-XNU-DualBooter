@@ -59,6 +59,15 @@ jobs:
             --report "$RUNNER_TEMP/unixnu-patch.json" \
             --github-output "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/unixnu-patch.json"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("device/board.toml")
+          t = p.read_text()
+          assert '"panic_screen" = true' in t, "panic_screen = true not found in board.toml"
+          t = t.replace('"panic_screen" = true', '"panic_screen" = false')
+          p.write_text(t)
+          print("Set panic_screen = false in device/board.toml (skips optional hardcoded entry-probe cave patch)")
+          PY
 
       - name: select Xcode 26.x
         run: |
