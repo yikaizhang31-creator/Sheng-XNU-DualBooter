@@ -1,0 +1,15 @@
+name: probe-macos-15
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - run: |
+          sw_vers
+          uname -m
+          ls -d /Applications/Xcode*.app || true
+          command -v newfs_apfs hdiutil || true
