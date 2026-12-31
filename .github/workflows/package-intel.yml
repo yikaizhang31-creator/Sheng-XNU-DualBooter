@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   package:
@@ -72,6 +73,71 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-version
+          echo "=== Predefined ARM macros ==="
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos clang -arch arm64e -dM -E -x c /dev/null | grep -E "ARM_ARCH|ATOMICS|PTRAUTH" || true
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos clang -arch arm64 -dM -E -x c /dev/null | grep -E "ARM_ARCH|ATOMICS|PTRAUTH" || true
+
+      - name: restore 44 GiB data.dbr seed from run 52890243388
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DEST="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime"
+          mkdir -p "$DEST"
+          gh run download 52890243388 --repo "${{ github.repository }}" -n seed-64g-macos-16k -D "$DEST"
+          ls -lh "$DEST"
+          cat "$DEST/inputs.json" || true
+
+      - name: ensure XNU ARMv8.2+/LSE CAS enabled for sched_clutch.c
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("UniXNU/scripts/build-xnu-4k-baseline.sh")
+          txt = p.read_text()
+          needle = 'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"'
+          assert needle in txt, "needle not found in build-xnu-4k-baseline.sh"
+          add = (
+              needle + '\n'
+              '# sheng (SM8550, ARMv9.0) enables CONFIG_SCHED_EDGE (__ARM_AMP__=1); sched_clutch.c requires\n'
+              '# OS_ATOMIC_USE_LLSC == 0 (defined(__ARM_ARCH_8_2__)). Ensure arm64e/armv8.3-a or armv8.2-a LSE.\n'
+              'EXTRA_MAKE_ARGS+=("sched_clutch.o_CFLAGS_ADD=-march=armv8.2-a -D__ARM_ARCH_8_2__=1")\n'
+              'if [ "$XNU_ARCH_STRING" = arm64e ]; then\n'
+              '  # Keep full arm64e pointer auth (v8.3-a+pauth) while exposing __ARM_ARCH_8_2__ for XNU atomics.\n'
+              '  for i in "${!EXTRA_MAKE_ARGS[@]}"; do\n'
+              '    if [[ "${EXTRA_MAKE_ARGS[$i]}" == sched_clutch.o_CFLAGS_ADD=* ]]; then\n'
+              '      EXTRA_MAKE_ARGS[$i]="sched_clutch.o_CFLAGS_ADD=-D__ARM_ARCH_8_2__=1"\n'
+              '    fi\n'
+              '  done\n'
+              'fi'
+          )
+          # Check whether -arch arm64e already emits LSE CAS; pass -march=armv8.3-a+pauth only if unsupported.
+          add = (
+              needle + '\n'
+              '# Fix sched_clutch.c: OS_ATOMIC_USE_LLSC requires __ARM_ARCH_8_2__ when CONFIG_SCHED_EDGE=1.\n'
+              'echo "=== build-xnu XNU_ARCH_STRING=$XNU_ARCH_STRING ==="\n'
+              'if xcrun --sdk "${XNU_SDKROOT:-iphoneos}" clang -arch "$XNU_ARCH_STRING" -dM -E -x c /dev/null | grep -q "__ARM_ARCH_8_2__"; then\n'
+              '  echo "clang -arch $XNU_ARCH_STRING already defines __ARM_ARCH_8_2__"\n'
+              'else\n'
+              '  echo "clang -arch $XNU_ARCH_STRING lacks __ARM_ARCH_8_2__; adding -march=armv8.2-a to sched_clutch.o"\n'
+              '  if [ "$XNU_ARCH_STRING" = arm64e ]; then\n'
+              '    EXTRA_MAKE_ARGS+=("sched_clutch.o_CFLAGS_ADD=-march=armv8.3-a")\n'
+              '  else\n'
+              '    EXTRA_MAKE_ARGS+=("sched_clutch.o_CFLAGS_ADD=-march=armv8.2-a")\n'
+              '  fi\n'
+              '  EXTRA_CFLAGS="$EXTRA_CFLAGS -D__ARM_ARCH_8_2__=1"\n'
+              'fi'
+          )
+          p.write_text(txt.replace(needle, add, 1))
+          PY
+          # Also guard sched_clutch.c error strictly only if still triggered: check arm64e macro in MakeInc
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("UniXNU/patches/xnu-12377/bcm2837-machine-config.patch")
+          txt = p.read_text()
+          old = "MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837"
+          new = "MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -D__ARM_ARCH_8_2__=1 -march=armv8.2-a"
+          # Only apply -march=armv8.2-a via the clean check in build-xnu above, OR better: check with clang!
+          print("bcm2837-machine-config.patch has MACHINE_FLAGS:", old in txt)
+          PY
 
       - name: tools (prebuilt macOS X64, no Homebrew LLVM source build)
         run: |
@@ -88,7 +154,6 @@ jobs:
           rm -f llvm.tar.xz
           sudo ln -sfn /usr/local/Cellar/llvm/19.1.7 /usr/local/opt/llvm
           sudo ln -sfn /usr/local/Cellar/llvm/19.1.7 /usr/local/opt/lld
-          ls -la /usr/local/opt/llvm/bin/clang /usr/local/opt/llvm/bin/lld-link /usr/local/opt/llvm/bin/llvm-lib /usr/local/opt/llvm/bin/llvm-rc /usr/local/opt/llvm/bin/llvm-nm /usr/local/opt/llvm/bin/llvm-objcopy
           echo "::endgroup::"
 
           echo "::group::Download prebuilt ipsw and glslang"
@@ -110,26 +175,22 @@ jobs:
           echo "::group::Build tiny C tools (bison, dtc, mtools, unifdef)"
           JOBS=$(sysctl -n hw.ncpu)
 
-          # bison 3.8.2 -> /usr/local/opt/bison (for IR3 parser and dtc)
           curl -fSL --retry 3 -o bison.tar.xz "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz"
           mkdir -p bison_src && tar -C bison_src --strip-components=1 -xJf bison.tar.xz
           (cd bison_src && ./configure --prefix=/usr/local/opt/bison --disable-nls && make -j"$JOBS" && sudo make install)
           export PATH="/usr/local/opt/bison/bin:$PATH"
           rm -rf bison.tar.xz bison_src
 
-          # dtc 1.8.1 (dtc, fdtget, fdtput)
           curl -fSL --retry 3 -o dtc.tar.xz "https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz"
           mkdir -p dtc_src && tar -C dtc_src --strip-components=1 -xJf dtc.tar.xz
           (cd dtc_src && make NO_PYTHON=1 NO_YAML=1 PREFIX=/usr/local -j"$JOBS" && sudo make NO_PYTHON=1 NO_YAML=1 PREFIX=/usr/local install-bin install-lib install-includes)
           rm -rf dtc.tar.xz dtc_src
 
-          # mtools 4.0.51 (mformat, mcopy)
           curl -fSL --retry 3 -o mtools.tar.gz "https://ftp.gnu.org/gnu/mtools/mtools-4.0.51.tar.gz"
           mkdir -p mtools_src && tar -C mtools_src --strip-components=1 -xzf mtools.tar.gz
           (cd mtools_src && ./configure --prefix=/usr/local --disable-floppyd ac_cv_path_MAKEINFO=missing && make -j"$JOBS" && sudo make install)
           rm -rf mtools.tar.gz mtools_src
 
-          # unifdef 2.12
           curl -fSL --retry 3 -o unifdef.tar.gz "https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz"
           mkdir -p unifdef_src && tar -C unifdef_src --strip-components=1 -xzf unifdef.tar.gz
           (cd unifdef_src && make && sudo make prefix=/usr/local install)
@@ -142,7 +203,6 @@ jobs:
           LLVM_PREFIX="/usr/local/opt/llvm"
           LLD_PREFIX="/usr/local/opt/lld"
           BISON_PREFIX="/usr/local/opt/bison"
-          echo "brew --prefix llvm => $(brew --prefix llvm 2>&1 || true)"
           {
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
@@ -169,16 +229,6 @@ jobs:
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
 
-          echo "=== Tool versions check ==="
-          bison --version | head -n 1
-          dtc --version
-          ipsw version
-          glslangValidator --version | head -n 2
-          "$TOOLCHAIN_DIR/clang" --version | head -n 1
-          "$TOOLCHAIN_DIR/lld-link" --version | head -n 1
-          cmake --version | head -n 1
-          ninja --version
-          zstd --version
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd glslangValidator bison pkg-config; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
           done
@@ -204,15 +254,15 @@ jobs:
             --uefi ../uefi-sheng \
             --init-data
 
-      - name: upload seed (44 GiB data.dbr)
-        if: always() && hashFiles('UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr') != ''
+      - name: upload logs on failure
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: seed-64g-macos-16k
-          retention-days: 7
+          name: failure-logs-${{ github.run_id }}
+          retention-days: 3
+          if-no-files-found: ignore
           path: |
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/logs/
 
       - name: upload images
         uses: actions/upload-artifact@v4
