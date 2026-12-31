@@ -212,7 +212,17 @@ jobs:
           # Keep LLVM clang OFF PATH so Xcode 26.3 clang compiles XNU/macOS cleanly.
           BISON_ONLY="$(pwd)/bison-bin"
           mkdir -p "$BISON_ONLY"
-          ln -sf "$BISON_PREFIX/bin/bison" "$BISON_ONLY/bison"
+          cat > "$BISON_ONLY/bison" <<BEOF
+#!/usr/bin/env bash
+exec env M4="$CF/bin/m4" BISON_PKGDATADIR="$CF/share/bison" "$CF/bin/bison" "\$@"
+BEOF
+          chmod +x "$BISON_ONLY/bison"
+          # Also test Xcode's built-in bison 2.3 cleanly without env pollution
+          printf '%%%%\na: '\''x'\'';\n' > /tmp/tb2.y
+          /Applications/Xcode_26.3.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/bison -o /tmp/tb2.c /tmp/tb2.y
+          "$BISON_ONLY/bison" -o /tmp/tb3.c /tmp/tb2.y
+          rm -f /tmp/tb2.y /tmp/tb2.c /tmp/tb3.c
+          echo "SELF_TEST_DUAL_BISON=PASS"
           {
             echo "$HOME/.cargo/bin"
             echo "$BISON_ONLY"
@@ -226,8 +236,7 @@ jobs:
           {
             echo "CLANG_BIN=$TOOLCHAIN_DIR/"
             echo "LLVM_PREFIX=$LLVM_PREFIX"
-            echo "M4=$CF/bin/m4"
-            echo "BISON_PKGDATADIR=$CF/share/bison"
+
             echo "LLD_PREFIX=$LLD_PREFIX"
             echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal"
             echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal"
