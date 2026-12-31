@@ -89,7 +89,6 @@ jobs:
           import re, subprocess
           from pathlib import Path
 
-          # 1. Ensure sched_clutch.c sees __ARM_ARCH_8_2__ (SM8550 is ARMv9.0).
           p = Path("UniXNU/scripts/build-xnu-4k-baseline.sh")
           txt = p.read_text()
           needle = 'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"'
@@ -110,9 +109,6 @@ jobs:
           )
           p.write_text(txt.replace(needle, add, 1))
 
-          # 2. Check all -Wno-* flags used in build scripts against Xcode 26.3 clang;
-          #    replace any unsupported flag (e.g. -Wno-unnecessary-virtual-specifier)
-          #    with -Wno-unknown-warning-option so -Werror never trips.
           clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True).strip()
           candidates = set()
           roots = [Path("UniXNU/scripts"), Path("UniXNU/local-tools"), Path("device/scripts"), Path("NativeMetal")]
@@ -145,57 +141,52 @@ jobs:
               if new_t != t:
                   f.write_text(new_t)
                   patched += 1
-                  print(f"  patched {f}")
           print(f"Total files patched: {patched}")
           PY
 
-      - name: tools (prebuilt macOS X64, no Homebrew LLVM source build)
+      - name: tools (prebuilt conda-forge LLVM 23.1.7 + ipsw + mtools + unifdef)
         run: |
           set -euo pipefail
           TB="$RUNNER_TEMP/toolbuild"
+          CF="$RUNNER_TEMP/cf-tools"
           mkdir -p "$TB"
           cd "$TB"
 
-          echo "::group::Download prebuilt LLVM 19.1.7 macOS X64"
-          curl -fSL --retry 3 -o llvm.tar.xz \
-            "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz"
-          sudo mkdir -p /usr/local/Cellar/llvm/19.1.7 /usr/local/opt
-          sudo tar -C /usr/local/Cellar/llvm/19.1.7 --strip-components=1 -xJf llvm.tar.xz
-          rm -f llvm.tar.xz
-          sudo ln -sfn /usr/local/Cellar/llvm/19.1.7 /usr/local/opt/llvm
-          sudo ln -sfn /usr/local/Cellar/llvm/19.1.7 /usr/local/opt/lld
+          echo "::group::Install conda-forge LLVM 23.1.7, clang-23, lld, bison, dtc, glslang"
+          curl -fSL --retry 3 "https://micro.mamba.pm/api/micromamba/osx-64/latest" | tar -xj bin/micromamba
+          ./bin/micromamba create -y -p "$CF" -c conda-forge --override-channels \
+            "llvm-tools=23.1.7" "clang-23=23.1.7" "lld=23.1.7" "bison=3.8.2" "dtc=1.7.2" "glslang=16.7.0"
+          sudo mkdir -p /usr/local/Cellar/llvm /usr/local/opt
+          sudo ln -sfn "$CF" /usr/local/Cellar/llvm/23.1.7
+          sudo ln -sfn /usr/local/Cellar/llvm/23.1.7 /usr/local/opt/llvm
+          sudo ln -sfn "$CF" /usr/local/opt/lld
+          sudo ln -sfn "$CF" /usr/local/opt/bison
+          for name in dtc fdtget fdtput glslangValidator glslang; do
+            sudo ln -sfn "$CF/bin/$name" "/usr/local/bin/$name"
+          done
           echo "::endgroup::"
 
-          echo "::group::Download prebuilt ipsw and glslang"
+          echo "::group::Quick self-test Mach-O llvm-objcopy 23.1.7"
+          /usr/local/opt/llvm/bin/llvm-objcopy --version
+          /usr/local/opt/llvm/bin/llvm-as --version
+          /usr/local/opt/lld/bin/lld-link --version
+          echo "struct S { S(); }; S::S(){} static S s;" > test_mi.cpp
+          xcrun --sdk iphoneos clang++ -arch arm64e -c test_mi.cpp -o test_mi.o
+          SYM=$(/usr/local/opt/llvm/bin/llvm-nm test_mi.o | awk '/__GLOBAL__sub_I_/ {print $3; exit}')
+          echo "Testing globalize on symbol: $SYM"
+          /usr/local/opt/llvm/bin/llvm-objcopy --remove-section=__DATA,__mod_init_func --globalize-symbol="$SYM" test_mi.o test_mi.late.o
+          echo "SELF_TEST_MACHO_OBJCOPY=PASS"
+          rm -f test_mi.cpp test_mi.o test_mi.late.o
+          echo "::endgroup::"
+
+          echo "::group::Download prebuilt ipsw + build mtools & unifdef"
           curl -fSL --retry 3 -o ipsw.tar.gz \
             "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz"
           sudo tar -C /usr/local/bin -xzf ipsw.tar.gz ipsw
           sudo chmod +x /usr/local/bin/ipsw
           rm -f ipsw.tar.gz
 
-          curl -fSL --retry 3 -o glslang.tar.gz \
-            "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz"
-          mkdir -p glslang_pkg
-          tar -C glslang_pkg -xzf glslang.tar.gz
-          sudo cp glslang_pkg/bin/glslang* /usr/local/bin/
-          sudo chmod +x /usr/local/bin/glslang*
-          rm -rf glslang.tar.gz glslang_pkg
-          echo "::endgroup::"
-
-          echo "::group::Build tiny C tools (bison, dtc, mtools, unifdef)"
           JOBS=$(sysctl -n hw.ncpu)
-
-          curl -fSL --retry 3 -o bison.tar.xz "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz"
-          mkdir -p bison_src && tar -C bison_src --strip-components=1 -xJf bison.tar.xz
-          (cd bison_src && ./configure --prefix=/usr/local/opt/bison --disable-nls && make -j"$JOBS" && sudo make install)
-          export PATH="/usr/local/opt/bison/bin:$PATH"
-          rm -rf bison.tar.xz bison_src
-
-          curl -fSL --retry 3 -o dtc.tar.xz "https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz"
-          mkdir -p dtc_src && tar -C dtc_src --strip-components=1 -xJf dtc.tar.xz
-          (cd dtc_src && make NO_PYTHON=1 NO_YAML=1 PREFIX=/usr/local -j"$JOBS" && sudo make NO_PYTHON=1 NO_YAML=1 PREFIX=/usr/local install-bin install-lib install-includes)
-          rm -rf dtc.tar.xz dtc_src
-
           curl -fSL --retry 3 -o mtools.tar.gz "https://ftp.gnu.org/gnu/mtools/mtools-4.0.51.tar.gz"
           mkdir -p mtools_src && tar -C mtools_src --strip-components=1 -xzf mtools.tar.gz
           (cd mtools_src && ./configure --prefix=/usr/local --disable-floppyd ac_cv_path_MAKEINFO=missing && make -j"$JOBS" && sudo make install)
@@ -213,9 +204,13 @@ jobs:
           LLVM_PREFIX="/usr/local/opt/llvm"
           LLD_PREFIX="/usr/local/opt/lld"
           BISON_PREFIX="/usr/local/opt/bison"
+          # Keep LLVM clang OFF PATH so Xcode 26.3 clang compiles XNU/macOS cleanly.
+          BISON_ONLY="$(pwd)/bison-bin"
+          mkdir -p "$BISON_ONLY"
+          ln -sf "$BISON_PREFIX/bin/bison" "$BISON_ONLY/bison"
           {
             echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
+            echo "$BISON_ONLY"
           } >> "$GITHUB_PATH"
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
@@ -239,9 +234,10 @@ jobs:
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
 
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd glslangValidator bison pkg-config; do
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd glslangValidator pkg-config; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
           done
+          [ -x "$BISON_ONLY/bison" ] || { echo "missing bison"; exit 1; }
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; exit 1; }
           done
