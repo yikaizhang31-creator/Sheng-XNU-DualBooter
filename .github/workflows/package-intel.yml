@@ -1,0 +1,173 @@
+name: package-dualboot-intel
+on:
+  workflow_dispatch:
+    inputs:
+      macos_partition_gib:
+        type: string
+        default: "64"
+      ram:
+        type: string
+        default: "12gb"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out UniXNU-sheng v1.1.2 (pinned green)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: v1.1.2
+          path: device
+          submodules: recursive
+      - name: Check out pinned UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: recursive
+      - name: Check out pinned NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 2ff51c48d99817a3ae586108388e8a3af4cd219b
+          path: NativeMetal
+      - name: Check out pinned uefi-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: patch UniXNU-sheng for unixnu partition (64 GiB)
+        id: dualpatches
+        env:
+          MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
+        run: |
+          python3 tools/patch_unixnu_sheng.py device \
+            --partition-gib "$MACOS_PARTITION_GIB" \
+            --report "$RUNNER_TEMP/unixnu-patch.json" \
+            --github-output "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/unixnu-patch.json"
+
+      - name: select Xcode 26.x
+        run: |
+          XCODE_DEV=""
+          LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+            XCODE_DEV="$LATEST_26/Contents/Developer"
+          else
+            XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain',{}).get('channel','stable'))")
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; exit 1; }
+          done
+
+      - name: package
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: "00000001"
+          UNIXNU_LAB_PASSWORD: "password"
+          UNIXNU_DATA_GIB: ${{ steps.dualpatches.outputs.data_gib }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RAM_TARGET: ${{ inputs.ram }}
+        run: |
+          scripts/package.sh \
+            --os macos \
+            --page-size 16k \
+            --ram "$RAM_TARGET" \
+            --gpu-backend native \
+            --unixnu ../UniXNU \
+            --uefi ../uefi-sheng \
+            --init-data
+
+      - name: upload seed (44 GiB data.dbr)
+        if: always() && hashFiles('UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: seed-64g-macos-16k
+          retention-days: 7
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/inputs.json
+
+      - name: upload images
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-macos-16k-12gb-unixnu64g
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot*.img
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/payload/payload.img
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/package.manifest.json
+
+      - name: build dual-boot boot images
+        env:
+          PATCH_REPORT: ${{ runner.temp }}/unixnu-patch.json
+        run: |
+          STOCK_BOOT="device/.cache/firmware/sheng/porting-inputs/boot.img"
+          if [ ! -f "$STOCK_BOOT" ]; then
+            STOCK_BOOT=$(find device/.cache/firmware -name boot.img -print -quit 2>/dev/null || true)
+          fi
+          [ -f "$STOCK_BOOT" ] || { echo "stock boot.img not found" >&2; exit 1; }
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          make -C . selector LLVM_BIN="$LLVM_BIN" AARCH64_CC="$LLVM_BIN/clang"
+          python3 tools/build_dualboot_images.py \
+            --boot-dir UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot \
+            --stock-boot "$STOCK_BOOT" \
+            --selector firmware/selector/build/selector.bin \
+            --output-dir dualboot-images \
+            --patch-report "$PATCH_REPORT"
+
+      - name: upload dual-boot images
+        uses: actions/upload-artifact@v4
+        with:
+          name: dualboot-images-macos-16k-12gb-unixnu64g
+          retention-days: 7
+          if-no-files-found: error
+          path: dualboot-images/
