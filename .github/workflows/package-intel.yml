@@ -73,9 +73,6 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-version
-          echo "=== Predefined ARM macros ==="
-          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos clang -arch arm64e -dM -E -x c /dev/null | grep -E "ARM_ARCH|ATOMICS|PTRAUTH" || true
-          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos clang -arch arm64 -dM -E -x c /dev/null | grep -E "ARM_ARCH|ATOMICS|PTRAUTH" || true
 
       - name: restore 44 GiB data.dbr seed from run 52890243388
         env:
@@ -85,39 +82,24 @@ jobs:
           mkdir -p "$DEST"
           gh run download 52890243388 --repo "${{ github.repository }}" -n seed-64g-macos-16k -D "$DEST"
           ls -lh "$DEST"
-          cat "$DEST/inputs.json" || true
 
-      - name: ensure XNU ARMv8.2+/LSE CAS enabled for sched_clutch.c
+      - name: compat fixes for Xcode 26.3 (CAS macro + unknown -Wno- flags)
         run: |
           python3 - <<'PY'
+          import re, subprocess
           from pathlib import Path
+
+          # 1. Ensure sched_clutch.c sees __ARM_ARCH_8_2__ (SM8550 is ARMv9.0).
           p = Path("UniXNU/scripts/build-xnu-4k-baseline.sh")
           txt = p.read_text()
           needle = 'EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"'
           assert needle in txt, "needle not found in build-xnu-4k-baseline.sh"
           add = (
               needle + '\n'
-              '# sheng (SM8550, ARMv9.0) enables CONFIG_SCHED_EDGE (__ARM_AMP__=1); sched_clutch.c requires\n'
-              '# OS_ATOMIC_USE_LLSC == 0 (defined(__ARM_ARCH_8_2__)). Ensure arm64e/armv8.3-a or armv8.2-a LSE.\n'
-              'EXTRA_MAKE_ARGS+=("sched_clutch.o_CFLAGS_ADD=-march=armv8.2-a -D__ARM_ARCH_8_2__=1")\n'
-              'if [ "$XNU_ARCH_STRING" = arm64e ]; then\n'
-              '  # Keep full arm64e pointer auth (v8.3-a+pauth) while exposing __ARM_ARCH_8_2__ for XNU atomics.\n'
-              '  for i in "${!EXTRA_MAKE_ARGS[@]}"; do\n'
-              '    if [[ "${EXTRA_MAKE_ARGS[$i]}" == sched_clutch.o_CFLAGS_ADD=* ]]; then\n'
-              '      EXTRA_MAKE_ARGS[$i]="sched_clutch.o_CFLAGS_ADD=-D__ARM_ARCH_8_2__=1"\n'
-              '    fi\n'
-              '  done\n'
-              'fi'
-          )
-          # Check whether -arch arm64e already emits LSE CAS; pass -march=armv8.3-a+pauth only if unsupported.
-          add = (
-              needle + '\n'
-              '# Fix sched_clutch.c: OS_ATOMIC_USE_LLSC requires __ARM_ARCH_8_2__ when CONFIG_SCHED_EDGE=1.\n'
               'echo "=== build-xnu XNU_ARCH_STRING=$XNU_ARCH_STRING ==="\n'
               'if xcrun --sdk "${XNU_SDKROOT:-iphoneos}" clang -arch "$XNU_ARCH_STRING" -dM -E -x c /dev/null | grep -q "__ARM_ARCH_8_2__"; then\n'
               '  echo "clang -arch $XNU_ARCH_STRING already defines __ARM_ARCH_8_2__"\n'
               'else\n'
-              '  echo "clang -arch $XNU_ARCH_STRING lacks __ARM_ARCH_8_2__; adding -march=armv8.2-a to sched_clutch.o"\n'
               '  if [ "$XNU_ARCH_STRING" = arm64e ]; then\n'
               '    EXTRA_MAKE_ARGS+=("sched_clutch.o_CFLAGS_ADD=-march=armv8.3-a")\n'
               '  else\n'
@@ -127,16 +109,44 @@ jobs:
               'fi'
           )
           p.write_text(txt.replace(needle, add, 1))
-          PY
-          # Also guard sched_clutch.c error strictly only if still triggered: check arm64e macro in MakeInc
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("UniXNU/patches/xnu-12377/bcm2837-machine-config.patch")
-          txt = p.read_text()
-          old = "MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837"
-          new = "MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -D__ARM_ARCH_8_2__=1 -march=armv8.2-a"
-          # Only apply -march=armv8.2-a via the clean check in build-xnu above, OR better: check with clang!
-          print("bcm2837-machine-config.patch has MACHINE_FLAGS:", old in txt)
+
+          # 2. Check all -Wno-* flags used in build scripts against Xcode 26.3 clang;
+          #    replace any unsupported flag (e.g. -Wno-unnecessary-virtual-specifier)
+          #    with -Wno-unknown-warning-option so -Werror never trips.
+          clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--find", "clang"], text=True).strip()
+          candidates = set()
+          roots = [Path("UniXNU/scripts"), Path("UniXNU/local-tools"), Path("device/scripts"), Path("NativeMetal")]
+          files = []
+          for r in roots:
+              if not r.is_dir():
+                  continue
+              for f in r.rglob("*"):
+                  if f.is_file() and f.suffix in (".py", ".sh", ".mk", ".toml", ".c", ".cpp"):
+                      t = f.read_text(errors="ignore")
+                      hits = re.findall(r"-Wno-[a-zA-Z0-9_+-]+", t)
+                      if hits:
+                          candidates.update(hits)
+                          files.append(f)
+          unsupported = set()
+          for flag in sorted(candidates):
+              res = subprocess.run(
+                  [clang, "-arch", "arm64e", "-Werror=unknown-warning-option", flag, "-x", "c++", "-fsyntax-only", "/dev/null"],
+                  capture_output=True, text=True
+              )
+              if res.returncode != 0 and "unknown warning option" in (res.stderr or ""):
+                  unsupported.add(flag)
+          print(f"Checked {len(candidates)} -Wno-* flags; unsupported on Xcode 26.3: {sorted(unsupported)}")
+          patched = 0
+          for f in files:
+              t = f.read_text(errors="ignore")
+              new_t = t
+              for flag in unsupported:
+                  new_t = new_t.replace(flag, "-Wno-unknown-warning-option")
+              if new_t != t:
+                  f.write_text(new_t)
+                  patched += 1
+                  print(f"  patched {f}")
+          print(f"Total files patched: {patched}")
           PY
 
       - name: tools (prebuilt macOS X64, no Homebrew LLVM source build)
