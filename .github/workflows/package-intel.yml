@@ -155,7 +155,7 @@ jobs:
           echo "::group::Install conda-forge LLVM 23.1.7, clang-23, lld, bison, dtc, glslang"
           curl -fSL --retry 3 "https://micro.mamba.pm/api/micromamba/osx-64/latest" | tar -xj bin/micromamba
           ./bin/micromamba create -y -p "$CF" -c conda-forge --override-channels \
-            "llvm-tools=23.1.7" "clang-23=23.1.7" "clang=23.1.7" "lld=23.1.7" "bison=3.8.2" "dtc=1.7.2" "glslang=16.7.0"
+            "llvm-tools=23.1.7" "clang-23=23.1.7" "clang=23.1.7" "lld=23.1.7" "bison=3.8.2" "m4" "dtc=1.7.2" "glslang=16.7.0"
           sudo mkdir -p /usr/local/Cellar/llvm /usr/local/opt
           sudo ln -sfn "$CF" /usr/local/Cellar/llvm/23.1.7
           sudo ln -sfn /usr/local/Cellar/llvm/23.1.7 /usr/local/opt/llvm
@@ -176,6 +176,11 @@ jobs:
           echo "Testing globalize on symbol: $SYM"
           /usr/local/opt/llvm/bin/llvm-objcopy --remove-section=__DATA,__mod_init_func --globalize-symbol="$SYM" test_mi.o test_mi.late.o
           echo "SELF_TEST_MACHO_OBJCOPY=PASS"
+          M4="$CF/bin/m4" BISON_PKGDATADIR="$CF/share/bison" "$CF/bin/bison" --version | head -n 1
+          printf '%%%%\na: "x";\n' > test_bison.y
+          M4="$CF/bin/m4" BISON_PKGDATADIR="$CF/share/bison" "$CF/bin/bison" -o test_bison.c test_bison.y
+          echo "SELF_TEST_BISON=PASS"
+          rm -f test_bison.y test_bison.c
           rm -f test_mi.cpp test_mi.o test_mi.late.o
           echo "::endgroup::"
 
@@ -221,6 +226,8 @@ jobs:
           {
             echo "CLANG_BIN=$TOOLCHAIN_DIR/"
             echo "LLVM_PREFIX=$LLVM_PREFIX"
+            echo "M4=$CF/bin/m4"
+            echo "BISON_PKGDATADIR=$CF/share/bison"
             echo "LLD_PREFIX=$LLD_PREFIX"
             echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal"
             echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal"
