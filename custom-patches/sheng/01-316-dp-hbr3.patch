@@ -1,0 +1,215 @@
+diff --git a/package/ShengDp.cpp b/package/ShengDp.cpp
+index 625e9bc3b..f42ba5be1 100644
+--- a/package/ShengDp.cpp
++++ b/package/ShengDp.cpp
+@@ -1242,7 +1242,8 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
+     const uint32_t prevRate = st->snap.link_rate_khz;
+     uint32_t rate = prevRate;
+     if (mode.pixel_clock_khz > sheng_dp_max_pclk_for_link(prevRate, st->snap.link_lanes)) {
+-        const uint32_t dpcdMax = st->snap.dpcd.max_link_rate_khz;
++        const uint32_t dpcdMax = sheng_dp_usable_rate(st->snap.dpcd.max_link_rate_khz, st->snap.hbr3_failed);
++        if (mode.pixel_clock_khz > sheng_dp_max_pclk_for_link(dpcdMax, st->snap.link_lanes)) return false;
+         const uint32_t needRate = sheng_dp_choose_link_rate(&mode, st->snap.link_lanes, dpcdMax);
+         if (needRate > prevRate && needRate <= dpcdMax) rate = needRate;
+     }
+@@ -1250,6 +1251,7 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
+         const uint8_t lanes = st->snap.link_lanes;
+         const bool rev = st->snap.reverse != 0u;
+         if (!dpTrainAt(st, rate, lanes, rev)) {
++            if (rate == 810000u && rate != prevRate) st->snap.hbr3_failed = 1u;
+             if (rate != prevRate) (void)dpTrainAt(st, prevRate, lanes, rev);
+             return false;
+         }
+@@ -1487,6 +1489,8 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
+         return false;
+     }
+ 
++    // After a failed HBR3 attempt, publish only lower rates until re-probe.
++    if (prefRate == 810000u && st->snap.link_rate_khz < prefRate) st->snap.hbr3_failed = 1u;
+     // Re-check chosen mode against actual trained link capacity.
+     if (mode.pixel_clock_khz > sheng_dp_max_pclk_for_link(st->snap.link_rate_khz, st->snap.link_lanes)) {
+         (void)sheng_dp_pick_best_mode(&st->snap.edid, st->snap.link_lanes, st->snap.link_rate_khz, &mode);
+@@ -1501,6 +1505,9 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
+ 
+ void clearSinkInfo(ShengDpState *st) {
+     st->snap.dpcd_ok = 0u;
++    st->snap.base_rev = st->snap.base_bw = st->snap.base_lanes = st->snap.base_aux = 0u;
++    st->snap.ext_state = st->snap.ext_rev = st->snap.ext_bw = st->snap.ext_lanes = 0u;
++    st->snap.hbr3_failed = 0u;
+     memset(&st->snap.dpcd, 0, sizeof(st->snap.dpcd));
+     memset(st->dpcdRaw, 0, sizeof(st->dpcdRaw));
+     st->snap.sink_count = 0u;
+@@ -1659,6 +1666,24 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
+     clearSinkInfo(st);
+ 
+     if (dpcdRead(st, 0x00000u, st->dpcdRaw, sizeof(st->dpcdRaw))) {
++        st->snap.base_rev = st->dpcdRaw[0];
++        st->snap.base_bw = st->dpcdRaw[1];
++        st->snap.base_lanes = st->dpcdRaw[2] & 0x1fu;
++        st->snap.base_aux = st->dpcdRaw[14];
++        if (sheng_dp_has_ext_caps(st->dpcdRaw)) {
++            uint8_t ext[16] = {};
++            st->snap.ext_state = 1u; // advertised, read failed
++            if (dpcdRead(st, 0x02200u, ext, sizeof(ext))) {
++                st->snap.ext_rev = ext[0];
++                st->snap.ext_bw = ext[1];
++                st->snap.ext_lanes = ext[2] & 0x1fu;
++                st->snap.ext_state = 2u; // read but rejected
++                if (sheng_dp_use_ext_caps(st->dpcdRaw, ext)) {
++                    memcpy(st->dpcdRaw, ext, sizeof(ext));
++                    st->snap.ext_state = 3u;
++                }
++            }
++        }
+         st->snap.dpcd_ok = sheng_dp_dpcd_parse(st->dpcdRaw, &st->snap.dpcd) ? 1u : 0u;
+         uint8_t sc = 0u;
+         if (dpcdRead(st, 0x00200u, &sc, 1u)) st->snap.sink_count = sc & 0x3fu;
+@@ -2302,7 +2327,8 @@ uint32_t sheng_dp_max_pclk_khz(void) {
+     IOLockLock(st->lock);
+     const uint8_t lanes = st->snap.link_lanes ? st->snap.link_lanes : (st->snap.four_lane ? 4u : 2u);
+     const uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : st->snap.link_rate_khz;
+-    const uint32_t cap = sheng_dp_max_pclk_for_link(maxRate, lanes);
++    const uint32_t cap = sheng_dp_max_pclk_for_link(
++        sheng_dp_usable_rate(maxRate, st->snap.hbr3_failed), lanes);
+     IOLockUnlock(st->lock);
+     return cap;
+ }
+diff --git a/package/ShengDpCore.h b/package/ShengDpCore.h
+index b0c972eea..937e3dc62 100644
+--- a/package/ShengDpCore.h
++++ b/package/ShengDpCore.h
+@@ -501,6 +501,8 @@ struct ShengDpStatusSnapshot {
+     uint32_t aux_err;
+     uint32_t aux_last_stat;
+     uint8_t  dpcd_ok;
++    uint8_t  base_rev, base_bw, base_lanes, base_aux;
++    uint8_t  ext_state, ext_rev, ext_bw, ext_lanes, hbr3_failed;
+     struct ShengDpDpcdCaps dpcd;
+     uint8_t  sink_count;
+     uint32_t edid_bytes;
+@@ -773,7 +775,10 @@ static inline void sheng_dp_rational_approx(uint64_t num, uint64_t den,
+ static inline uint32_t sheng_dp_max_pclk_for_link(uint32_t link_rate_khz, uint8_t lanes)
+ {
+     // 8b/10b link bandwidth: link_rate_khz is already symbol rate (kSym/s = kBytes/s per lane);
+-    // 24bpp RGB uses 3 bytes/pixel; keep 5% margin (divide by 3.15).
++    // 24bpp RGB. HBR3 x2 carries 540 MHz raw. Admit reduced blanking up to
++    // 527.85 MHz (at least 2% spare), never a 533.25 or 594 MHz timing.
++    if (link_rate_khz == 810000u && lanes == 2u) return 527850u;
++    // Retain the original 5% guard for every other link.
+     return (uint32_t)(((uint64_t)link_rate_khz * (uint64_t)lanes * 1000ULL) / 3150ULL);
+ }
+ 
+@@ -1176,6 +1181,29 @@ static inline int sheng_dp_dpcd_parse(const uint8_t dpcd[16], struct ShengDpDpcd
+     return 1;
+ }
+ 
++// DP 1.3+ extended receiver capability field. Never probe a legacy branch
++// without the presence bit. A rejected or truncated read leaves base intact.
++static inline int sheng_dp_has_ext_caps(const uint8_t base[16])
++{
++    return base && (base[14] & 0x80u);
++}
++
++static inline int sheng_dp_use_ext_caps(const uint8_t base[16], const uint8_t ext[16])
++{
++    struct ShengDpDpcdCaps caps;
++    if (!sheng_dp_has_ext_caps(base) || !ext || ext[0] < base[0]) return 0;
++    if (ext[0] != 0x13u && ext[0] != 0x14u && ext[0] != 0x20u && ext[0] != 0x21u) return 0;
++    if (ext[1] != 6u && ext[1] != 10u && ext[1] != 20u && ext[1] != 30u) return 0;
++    if (ext[1] == 30u && !(ext[3] & 0x80u)) return 0; // HBR3 requires TPS4
++    if ((ext[14] & 0x7fu) > 4u) return 0;
++    return sheng_dp_dpcd_parse(ext, &caps) && caps.max_lanes != 3u;
++}
++
++static inline uint32_t sheng_dp_usable_rate(uint32_t advertised, uint8_t failed)
++{
++    return failed && advertised == 810000u ? 540000u : advertised;
++}
++
+ // Decides whether a discovered DP peer represents a live powered display rather than an
+ // idle/unpowered USB-C-to-DP adapter/branch chip (which answers DPCD but has no EDID or sink).
+ static inline int sheng_dp_sink_ready_for_display(uint8_t dp_level, uint8_t dpcd_ok,
+@@ -1513,11 +1541,12 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
+ 
+     if (pos + 1u < cap) {
+         n = snprintf(out + pos, cap - pos,
+-                     "aux ok=%u err=%u stat=%#x dpcd=%u(rev=%#x rate=%u lanes=%u ef=%u tps3=%u tps4=%u) sink=%u\n",
++                     "aux ok=%u err=%u stat=%#x dpcd=%u(rev=%#x rate=%u lanes=%u ef=%u tps3=%u tps4=%u) sink=%u base=%x/%x/%u aux14=%x ext=%u:%x/%x/%u hbr3fail=%u\n",
+                      s->aux_ok, s->aux_err, s->aux_last_stat, s->dpcd_ok,
+                      s->dpcd.rev, s->dpcd.max_link_rate_khz, s->dpcd.max_lanes,
+                      s->dpcd.enhanced_frame, s->dpcd.tps3_supported, s->dpcd.tps4_supported,
+-                     s->sink_count);
++                     s->sink_count, s->base_rev, s->base_bw, s->base_lanes, s->base_aux,
++                     s->ext_state, s->ext_rev, s->ext_bw, s->ext_lanes, s->hbr3_failed);
+         if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
+     }
+ 
+diff --git a/package/tests/sheng_dp_core_host.c b/package/tests/sheng_dp_core_host.c
+index e007cb742..0cbb43b9a 100644
+--- a/package/tests/sheng_dp_core_host.c
++++ b/package/tests/sheng_dp_core_host.c
+@@ -611,8 +611,64 @@ static void test_irq_settle_and_resume(void)
+     CHECK(SHENG_DP_RESUME_GUARD_MS > 2u * SHENG_DP_IRQ_SETTLE_MS);
+ }
+ 
++static void test_dp_ext_and_two_lane_uhd(void)
++{
++    uint8_t base[16] = {0x12, 0x14, 0xc2, 0x80};
++    uint8_t ext[16] = {0x14, 0x1e, 0xc2, 0x80};
++    CHECK(!sheng_dp_has_ext_caps(base) && !sheng_dp_use_ext_caps(base, ext));
++    base[14] = 0x81; // Extended caps present, nonzero AUX interval.
++    CHECK(sheng_dp_has_ext_caps(base) && !sheng_dp_use_ext_caps(base, NULL));
++    CHECK(sheng_dp_use_ext_caps(base, ext));
++    const struct InvalidCap { unsigned offset; uint8_t value; } invalid[] = {
++        {0, 0x11}, {0, 0xff}, {1, 0x19}, {1, 0xff}, {2, 0}, {2, 3}, {2, 5},
++        {3, 0}, // HBR3 without TPS4
++        {14, 0xff}
++    };
++    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
++        uint8_t bad[16];
++        memcpy(bad, ext, sizeof(bad));
++        bad[invalid[i].offset] = invalid[i].value;
++        CHECK(!sheng_dp_use_ext_caps(base, bad));
++    }
++    base[0] = 0x20;
++    CHECK(!sheng_dp_use_ext_caps(base, ext)); // valid revision, older than base
++    base[0] = 0x12;
++    ext[1] = 0x14; ext[3] = 0;
++    CHECK(sheng_dp_use_ext_caps(base, ext)); // HBR2 without TPS4
++    CHECK(sheng_dp_usable_rate(270000u, 1u) == 270000u);
++    CHECK(sheng_dp_usable_rate(810000u, 1u) == 540000u);
++    CHECK(sheng_dp_usable_rate(810000u, 0u) == 810000u);
++    CHECK(sheng_dp_max_pclk_for_link(540000u, 2u) == 342857u);
++    CHECK(sheng_dp_max_pclk_for_link(810000u, 2u) == 527850u);
++    // Preferred reduced-blanking timing followed by the two QHD modes.
++    struct ShengDpTiming uhd = {527850u, 3840, 70, 32, 16, 2160, 90, 8, 10, 60, 0, 0, 1};
++    struct ShengDpTiming qhd = {241700u, 2560, 160, 48, 32, 1440, 41, 3, 5, 60, 0, 0, 0};
++    struct ShengDpTiming fast = {497750u, 2560, 160, 48, 32, 1440, 85, 3, 5, 120, 0, 0, 0};
++    struct ShengDpEdidInfo edid;
++    memset(&edid, 0, sizeof(edid));
++    edid.valid = 1; edid.mode_count = 3;
++    edid.modes[0] = uhd; edid.modes[1] = qhd; edid.modes[2] = fast;
++    struct ShengDpTiming out;
++    CHECK(sheng_dp_pick_best_mode(&edid, 2, 810000u, &out) && out.pixel_clock_khz == 527850u);
++    CHECK(sheng_dp_pick_best_mode(&edid, 2, 540000u, &out) && out.pixel_clock_khz == 241700u);
++    CHECK(sheng_dp_pick_best_mode(&edid, 4, 540000u, &out) && out.pixel_clock_khz == 527850u);
++    CHECK(sheng_dp_choose_link_rate(&uhd, 2, 810000u) == 810000u);
++    edid.modes[0].pixel_clock_khz = 527851u;
++    CHECK(sheng_dp_pick_best_mode(&edid, 2, 810000u, &out) && out.pixel_clock_khz == 497750u);
++    edid.modes[0].pixel_clock_khz = 594000u;
++    CHECK(sheng_dp_pick_best_mode(&edid, 2, 810000u, &out) && out.pixel_clock_khz == 497750u);
++    edid.modes[0].pixel_clock_khz = 533250u;
++    CHECK(sheng_dp_pick_best_mode(&edid, 2, 810000u, &out) && out.pixel_clock_khz == 497750u);
++    struct ShengDpTuParams tu;
++    CHECK(sheng_dp_calc_tu(&uhd, 810000u, 2u, &tu) && tu.valid_upper <= tu.tu_size && tu.valid_upper > 0);
++    CHECK(!sheng_dp_calc_tu(&uhd, 540000u, 2u, &tu));
++    struct ShengDpDpuPlan plan;
++    CHECK(sheng_dp_dpu_plan_mode(&uhd, &plan) && plan.dual_lm && plan.slice_left == 1920u);
++}
++
+ int main(void)
+ {
++    test_dp_ext_and_two_lane_uhd();
+     test_altmode_wire();
+     test_mux_planners();
+     test_dpcd_and_edid();
