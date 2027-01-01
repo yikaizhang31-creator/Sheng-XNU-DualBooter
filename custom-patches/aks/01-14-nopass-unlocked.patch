@@ -82,8 +82,8 @@ index 79340fc..9665a9e 100644
                  sb = gKeybag.blockedRemainingSec(cb);
              }
 +            if (noPasscodeUnlockedActive()) {
-+                flags = kStateUnlockedSinceBoot;
-+                sls = kLockUnlocked;
++                flags = unixnu::aks_keybag::kStateUnlockedSinceBoot;
++                sls = unixnu::aks_keybag::kLockUnlocked;
 +                sfa = 0;
 +                sb = 0;
 +            }
@@ -95,8 +95,8 @@ index 79340fc..9665a9e 100644
                  sb = gKeybag.blockedRemainingSec(cb);
              }
 +            if (noPasscodeUnlockedActive()) {
-+                flags = kStateUnlockedSinceBoot;
-+                sls = kLockUnlocked;
++                flags = unixnu::aks_keybag::kStateUnlockedSinceBoot;
++                sls = unixnu::aks_keybag::kLockUnlocked;
 +                sfa = 0;
 +                sb = 0;
 +            }
@@ -107,7 +107,7 @@ index 79340fc..9665a9e 100644
                          outFlags = static_cast<uint64_t>(bagIsUserScoped(handle)
                              ? gKeybag.stateFlagsFor(passcodeUid(handle))
                              : gKeybag.stateFlags());
-+                        if (noPasscodeUnlockedActive()) outFlags = kStateUnlockedSinceBoot;
++                        if (noPasscodeUnlockedActive()) outFlags = unixnu::aks_keybag::kStateUnlockedSinceBoot;
                      }
                  }
                  if (bio_unlock_active()) outFlags |= kBioUnlockTokenFlag;
