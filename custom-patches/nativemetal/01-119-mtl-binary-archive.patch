@@ -1549,7 +1549,7 @@ index 0000000..d41fe6f
 +    nmba_sha256_bytes(buf.data(), buf.size(), outPipeKey.data());
 +}
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 659947b..7303caa 100644
+index 659947b..448f05a 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -156,6 +156,13 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -1693,7 +1693,7 @@ index 659947b..7303caa 100644
                      return NO;
                  }
              }
-@@ -22874,6 +22932,142 @@ struct AirLinkedCompileBundle {
+@@ -22874,6 +22932,143 @@ struct AirLinkedCompileBundle {
      }
  };
  
@@ -1734,7 +1734,8 @@ index 659947b..7303caa 100644
 +                                                      uint32_t clampedUboSpec,
 +                                                      const uint32_t *uboSpecSlots,
 +                                                      const uint32_t *uboSpecOffsets,
-+                                                      const uint32_t *uboSpecValues);
++                                                      const uint32_t *uboSpecValues,
++                                                      const uint8_t *airCacheKey32 = nullptr);
 +
 +// Shared NmAirCompileRequest builder used by both nm_v2_compile_air_function_ex and
 +// nmba_compute_stage_key so binary-archive stage keys cannot drift from live compilation.
@@ -1836,7 +1837,7 @@ index 659947b..7303caa 100644
  // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
  // MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
  // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st` / `st->_airCompilerLock`, never back to `fn`)
-@@ -22924,6 +23118,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -22924,6 +23119,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          return NO;
      }
  
@@ -1846,7 +1847,7 @@ index 659947b..7303caa 100644
      NMV2_LOCK(fn) {
          // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
          // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
-@@ -22937,74 +23134,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -22937,74 +23135,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
              constantValues ? [constantValues copy] : fn->_constantValuesSnapshot;
          std::vector<NmAirFuncConstValue> fcBuf;
          uint8_t localFcHash[32]{};
@@ -1930,7 +1931,7 @@ index 659947b..7303caa 100644
  
          NmAirCompiledShader compiled{};
          NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
-@@ -23129,6 +23270,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23129,6 +23271,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                  } else {
                      std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
                      if (comp) {
@@ -1938,7 +1939,7 @@ index 659947b..7303caa 100644
                          ast = nm_air_compile(comp.get(), &req, &compiled);
                          [st _releaseAirCompiler:std::move(comp)];
                      } else {
-@@ -23182,6 +23324,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23182,6 +23325,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          } else {
              std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
              if (comp) {
@@ -1946,13 +1947,19 @@ index 659947b..7303caa 100644
                  ast = nm_air_compile(comp.get(), &req, &compiled);
                  [st _releaseAirCompiler:std::move(comp)];
              } else {
-@@ -23242,6 +23385,38 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23242,6 +23386,45 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
              return NO;
          }
  
 +        nm_v2_populate_function_from_air_compiled(
 +            fn, compiled, localFcHash, effectiveCV, req.flags,
-+            clampedUboSpec, uboSpecSlots, uboSpecOffsets, uboSpecValues);
++            clampedUboSpec, uboSpecSlots, uboSpecOffsets, uboSpecValues,
++#if NM_V2_HAS_AIR_CACHE
++            haveKey ? cacheKey.bytes : nullptr
++#else
++            nullptr
++#endif
++        );
 +        if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u &&
 +            !hasLocalOverride && !binningPass && globalAddrBufferMask == 0u &&
 +            uboSpecCount == 0u && (!forceFsDescSet1 || fn->_functionType == MTLFunctionTypeFragment) &&
@@ -1980,12 +1987,24 @@ index 659947b..7303caa 100644
 +                                                      uint32_t clampedUboSpec,
 +                                                      const uint32_t *uboSpecSlots,
 +                                                      const uint32_t *uboSpecOffsets,
-+                                                      const uint32_t *uboSpecValues) {
++                                                      const uint32_t *uboSpecValues,
++                                                      const uint8_t *airCacheKey32) {
 +    NMV2_LOCK(fn) {
          if (fn->_hasAirCompiled) {
              if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
              fn->_airCompiledOwner = nil;
-@@ -23431,7 +23606,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23250,8 +23433,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         fn->_airCompiled = compiled;
+         memcpy(fn->_fcHash, localFcHash, 32);
+ #if NM_V2_HAS_AIR_CACHE
+-        if (haveKey) {
+-            memcpy(fn->_airCacheKey, cacheKey.bytes, 32);
++        if (airCacheKey32) {
++            memcpy(fn->_airCacheKey, airCacheKey32, 32);
+             fn->_hasAirCacheKey = YES;
+         } else {
+             memset(fn->_airCacheKey, 0, 32);
+@@ -23431,7 +23614,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          fn->_argbufTpPtrCount = 0u;
          fn->_directUboCount = 0u;
          fn->_directUboRefBufMask = 0u;
@@ -1994,7 +2013,7 @@ index 659947b..7303caa 100644
          fn->_hasBindingReflection = YES;
          // Highest bindless slot (and exact slot bitmask) the shader can read, bound or not: the graphics
          // FAST_BINDLESS slice covers it and explicitly zeroes any reflected-but-unbound slot without
-@@ -23555,8 +23730,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23555,8 +23738,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                  }
              } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE &&
                         b.metal_index < kNMV2MaxTextureSlots &&
@@ -2004,7 +2023,7 @@ index 659947b..7303caa 100644
                  fn->_mipWriteTexIndex = (uint16_t)b.metal_index;
                  fn->_mipWriteBaseSlot = (uint16_t)b.desc_slot;
                  fn->_mipWriteSlotCount = (uint16_t)b.buffer_size;
-@@ -23661,7 +23835,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23661,7 +23843,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          }
          fn->_ir3Bytecode = [NSData dataWithBytes:compiled.ir3_bytes length:compiled.ir3_byte_count];
          fn->_hasAirCompiled = YES;
@@ -2013,7 +2032,7 @@ index 659947b..7303caa 100644
      }
  }
  
-@@ -24330,6 +24504,8 @@ struct NMV2ReflectionObjectBuilder {
+@@ -24330,6 +24512,8 @@ struct NMV2ReflectionObjectBuilder {
          if (!_metallibData || _metallibData.length == 0 || !_name || _name.length == 0) {
              _functionConstantsDictionary = @{};
              _declaredFunctionConstantIndices = [NSSet set];
@@ -2022,7 +2041,7 @@ index 659947b..7303caa 100644
              _hasFunctionConstantMetadata = YES;
              return;
          }
-@@ -24342,14 +24518,22 @@ struct NMV2ReflectionObjectBuilder {
+@@ -24342,14 +24526,22 @@ struct NMV2ReflectionObjectBuilder {
              NSMutableDictionary<NSString *, MTLFunctionConstant *> *dict =
                  [[NSMutableDictionary alloc] initWithCapacity:count];
              NSMutableSet<NSNumber *> *indices = [[NSMutableSet alloc] initWithCapacity:count];
@@ -2046,7 +2065,7 @@ index 659947b..7303caa 100644
                  fc->_index = fcs[i].index;
                  fc->_required = (fcs[i].required != 0);
                  if (fcName.length > 0) {
-@@ -24359,16 +24543,22 @@ struct NMV2ReflectionObjectBuilder {
+@@ -24359,16 +24551,22 @@ struct NMV2ReflectionObjectBuilder {
              if (fcs) nm_air_metallib_free_function_constants(fcs);
              _functionConstantsDictionary = [dict copy];
              _declaredFunctionConstantIndices = [indices copy];
@@ -2069,7 +2088,7 @@ index 659947b..7303caa 100644
          _hasFunctionConstantMetadata = YES;
      }
  }
-@@ -24377,15 +24567,21 @@ struct NMV2ReflectionObjectBuilder {
+@@ -24377,15 +24575,21 @@ struct NMV2ReflectionObjectBuilder {
      [proto _ensureFunctionConstantMetadata];
      NSDictionary<NSString *, MTLFunctionConstant *> *dict = nil;
      NSSet<NSNumber *> *indices = nil;
@@ -2091,7 +2110,7 @@ index 659947b..7303caa 100644
          _hasFunctionConstantMetadata = hasMeta;
      }
  }
-@@ -25553,6 +25749,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+@@ -25553,6 +25757,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
          fn->_specializedBitcodeData = src->_specializedBitcodeData;
          fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
          fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
@@ -2100,7 +2119,7 @@ index 659947b..7303caa 100644
          fn->_hasFunctionConstantMetadata = src->_hasFunctionConstantMetadata;
          fn->_stitchReflectionParsed = src->_stitchReflectionParsed;
          fn->_stitchArguments = src->_stitchArguments;
-@@ -25669,7 +25867,62 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+@@ -25669,7 +25875,62 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
      return fn;
  }
  
@@ -2164,7 +2183,7 @@ index 659947b..7303caa 100644
      if (name.length == 0) return nil;
      static const char kHex[] = "0123456789abcdef";
      char hex[65];
-@@ -25877,36 +26130,61 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+@@ -25877,36 +26138,61 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
          return fn;
      }
  
@@ -2248,7 +2267,7 @@ index 659947b..7303caa 100644
      return fn;
  #else
      (void)constantValues;
-@@ -26328,6 +26606,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+@@ -26328,6 +26614,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
                                                            uboSpecSlots:uboSpecSlots
                                                          uboSpecOffsets:uboSpecOffsets
                                                           uboSpecValues:uboSpecValues
@@ -2256,7 +2275,7 @@ index 659947b..7303caa 100644
                                                                   error:&specErr];
      NMV2ComputePipelineState *result =
          [specPso isKindOfClass:[NMV2ComputePipelineState class]]
-@@ -26951,33 +27230,1010 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+@@ -26951,33 +27238,1010 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
  - (id<MTLDevice>)device { return _device; }
  @end
  
@@ -2741,7 +2760,7 @@ index 659947b..7303caa 100644
 +        }
 +        nm_v2_populate_function_from_air_compiled(
 +            outFn, decoded, localFcHash, templateFn->_constantValuesSnapshot, compileFlags,
-+            0u, nullptr, nullptr, nullptr);
++            0u, nullptr, nullptr, nullptr, ck.bytes);
 +        return outFn;
 +#else
 +        (void)compileFlags;
@@ -3275,7 +3294,7 @@ index 659947b..7303caa 100644
  }
  @end
  
-@@ -44752,7 +46008,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -44752,7 +46016,7 @@ static inline Class nm_v2_device_superclass(void) {
  - (BOOL)supportsInt64 { return YES; }
  - (BOOL)supportsYCBCRFormats { return NO; }
  - (BOOL)supportsBufferWithIOSurface { return YES; }
@@ -3284,7 +3303,7 @@ index 659947b..7303caa 100644
  - (BOOL)supportsPipelineLibraries { return NO; }
  - (BOOL)supportsLargeFramebufferConfigs { return YES; }
  - (BOOL)isLargeMRTSupported { return YES; }
-@@ -51043,7 +52299,6 @@ static const char *nm_v2_compiler_rev_str(void) {
+@@ -51043,7 +52307,6 @@ static const char *nm_v2_compiler_rev_str(void) {
  #endif
  }
  
@@ -3292,7 +3311,7 @@ index 659947b..7303caa 100644
  static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
      NMV2Function *fn = [[NMV2Function alloc] init];
      fn->_device = src->_device;
-@@ -51082,7 +52337,6 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
+@@ -51082,7 +52345,6 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
      memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
      return fn;
  }
@@ -3300,7 +3319,7 @@ index 659947b..7303caa 100644
  
  static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      NMV2Function *fn = [[NMV2Function alloc] init];
-@@ -51160,6 +52414,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51160,6 +52422,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                           uboSpecSlots:nullptr
                                         uboSpecOffsets:nullptr
                                          uboSpecValues:nullptr
@@ -3308,7 +3327,7 @@ index 659947b..7303caa 100644
                                                  error:error];
  }
  
-@@ -51173,6 +52428,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51173,6 +52436,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                         uboSpecSlots:(const uint32_t *)uboSpecSlots
                                                       uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                        uboSpecValues:(const uint32_t *)uboSpecValues
@@ -3316,7 +3335,7 @@ index 659947b..7303caa 100644
                                                                error:(NSError **)error {
      NMV2DeviceState *st = nm_v2_state(self);
      if (!st || !st->_dev) {
-@@ -51195,37 +52451,33 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51195,37 +52459,33 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          linkedFunctions, &linkedHashes, &missingLinked, nm_v2_effective_preloaded_libraries(preloadedLibraries, fn));
  
  #if NM_V2_HAS_AIR_COMPILER
@@ -3381,7 +3400,7 @@ index 659947b..7303caa 100644
          }
      }
  #else
-@@ -51235,6 +52487,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51235,6 +52495,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      (void)uboSpecSlots;
      (void)uboSpecOffsets;
      (void)uboSpecValues;
@@ -3395,7 +3414,7 @@ index 659947b..7303caa 100644
      if (resolvedLinked.count > 0) {
          missingLinked += (uint32_t)resolvedLinked.count;
      }
-@@ -51520,8 +52779,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51520,8 +52787,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                             options:(MTLPipelineOption)options
                                                          reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                                               error:(NSError **)error {
@@ -3409,7 +3428,7 @@ index 659947b..7303caa 100644
      id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:error];
      if (pso && reflection) *reflection = ((NMV2ComputePipelineState *)pso).reflection;
      return pso;
-@@ -51562,16 +52825,66 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51562,16 +52833,66 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                               options:(MTLPipelineOption)options
                                                            reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                                                 error:(NSError **)error {
@@ -3478,7 +3497,7 @@ index 659947b..7303caa 100644
                                                                             error:error];
      if (pso && reflection) *reflection = ((NMV2ComputePipelineState *)pso).reflection;
      return pso;
-@@ -51602,6 +52915,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51602,6 +52923,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
  
  - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                               error:(NSError **)error {
@@ -3491,7 +3510,7 @@ index 659947b..7303caa 100644
      NM_CPUPROF_SCOPE(kNmProfNewPSO);
      NMV2DeviceState *st = nm_v2_state(self);
      if (!st || !st->_dev) {
-@@ -51645,6 +52964,70 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51645,6 +52972,70 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          fsFn = (NMV2Function *)descriptor.fragmentFunction;
      }
  
@@ -3562,7 +3581,7 @@ index 659947b..7303caa 100644
      std::vector<uint8_t> linkedHashes;
      uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
      NSArray *vsPreloaded = descriptor.vertexPreloadedLibraries;
-@@ -51658,36 +53041,28 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51658,36 +53049,28 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
  
  #if NM_V2_HAS_AIR_COMPILER
@@ -3621,7 +3640,7 @@ index 659947b..7303caa 100644
          }
      }
      // v321: For depth/stencil-only pipelines (fragmentFunction == nil), substitute the position-only
-@@ -51748,8 +53123,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51748,8 +53131,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
              }
          }
      }
@@ -3632,7 +3651,7 @@ index 659947b..7303caa 100644
          const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_state_chip_id(st));
          const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
          if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
-@@ -51776,6 +53151,21 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -51776,6 +53159,21 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          }
      }
  #else
@@ -3654,7 +3673,7 @@ index 659947b..7303caa 100644
      (void)synthesizedEmptyDepthFs;
      if (vsResolvedLinked.count > 0) missingLinked += (uint32_t)vsResolvedLinked.count;
      if (fsResolvedLinked.count > 0) missingLinked += (uint32_t)fsResolvedLinked.count;
-@@ -52524,20 +53914,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -52524,20 +53922,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      }
  #if NM_V2_HAS_AIR_COMPILER
      if (!psoDiskHit && vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) {
@@ -3676,7 +3695,7 @@ index 659947b..7303caa 100644
          const NmAirReflection *fsReflPtr =
              fsFn->_hasAirCompiled ? &fsFn->_airCompiled.reflection : &emptyFsRefl;
          NmAirVsFsLinkage link{};
-@@ -53100,19 +54477,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -53100,19 +54485,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
              const BOOL compiledOk = nm_v2_compile_air_function_ex(
                  st, cand, nil, descriptor.vertexLinkedFunctions,
                  NO, NO, nullptr, &binErr, 1u, nullptr, vsPreloaded, YES);
@@ -3697,7 +3716,7 @@ index 659947b..7303caa 100644
              if (eligible) {
                  binVs = cand;
                  NMV2_LOCK(vsFn) {
-@@ -53139,7 +54504,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -53139,7 +54512,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                  }
              }
          }
@@ -3706,7 +3725,7 @@ index 659947b..7303caa 100644
              const uint64_t binBytes = (uint64_t)binVs->_ir3Bytecode.length;
              NMV2ShaderBinarySlab *binShaderSlab = nil;
              NmV2ResourceInfo binVsInfo{};
-@@ -53153,20 +54518,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -53153,20 +54526,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                      outInfo:&binVsInfo
                                 outImmOffset:&binImmOffset
                                        outRc:&binAllocRc]) {
@@ -3728,7 +3747,7 @@ index 659947b..7303caa 100644
  
                  NmAirVsFsLinkage binLink{};
                  if (nm_air_link_vs_fs(&binVs->_airCompiled.reflection, &emptyBinFsRefl, &binLink) == NM_AIR_OK) {
-@@ -53331,20 +54683,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -53331,20 +54691,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          BOOL binLinkOk = NO;
  #if NM_V2_HAS_AIR_COMPILER
          if (linkedFromAir && vsFn->_hasAirCompiled) {
@@ -3750,7 +3769,7 @@ index 659947b..7303caa 100644
  
              NmAirVsFsLinkage binLink{};
              if (nm_air_link_vs_fs(&vsFn->_airCompiled.reflection, &emptyBinFsRefl, &binLink) == NM_AIR_OK) {
-@@ -53603,9 +54942,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -53603,9 +54950,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                             options:(MTLPipelineOption)options
                                                          reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
                                                               error:(NSError **)error {
@@ -3763,7 +3782,7 @@ index 659947b..7303caa 100644
      if (pso && reflection) *reflection = ((NMV2RenderPipelineState *)pso).reflection;
      return pso;
  }
-@@ -53861,12 +55201,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -53861,12 +55209,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
  
  - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                   error:(NSError **)error {
@@ -3777,7 +3796,7 @@ index 659947b..7303caa 100644
  }
  
  // nm03 P0-1: Populate `_MTLDevice`'s embedded limits struct (read directly by macOS IconRendering /
-@@ -54436,6 +55771,55 @@ extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunctio
+@@ -54436,6 +55779,55 @@ extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunctio
      return [fn isKindOfClass:[NMV2Function class]] ? nm_v2_clone_compiled_function((NMV2Function *)fn) : nil;
  }
  
